@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { MAX_FILTER_DESCRIPTION_LENGTH } from "../types";
 import type {
   EventBundle,
   EventDecision,
@@ -10,6 +11,7 @@ import type {
 
 interface ProposalEvaluation {
   proposalId: string;
+  description?: string;
   title?: string;
   reason?: string;
   confidence?: number;
@@ -21,9 +23,18 @@ interface ProposalEvaluation {
   importedCount: number;
   rejectedCount: number;
   unmatchedCount: number;
+  importedMatches: EventMatchSummary[];
+  rejectedMatches: EventMatchSummary[];
   importedSample: EventBundle[];
   rejectedSample: EventBundle[];
   unmatchedSample: EventBundle[];
+}
+
+interface EventMatchSummary {
+  eventId: string;
+  eventName: string;
+  platform: string;
+  eventDate: string;
 }
 
 interface Args {
@@ -31,6 +42,7 @@ interface Args {
   proposalPath: string;
   outPath: string;
   sampleSize: number;
+  noOffers: boolean;
 }
 
 const ROOT = process.cwd();
@@ -45,9 +57,12 @@ async function main() {
   const events = await loadEvents(args.eventsPath);
   const proposal = await loadProposal(args.proposalPath);
   const evaluation = evaluateProposal(proposal, events, args.sampleSize);
+  const reportEvaluation = args.noOffers
+    ? omitOffersFromEvaluation(evaluation)
+    : evaluation;
 
   await mkdir(path.dirname(args.outPath), { recursive: true });
-  await writeJson(args.outPath, evaluation);
+  await writeJson(args.outPath, reportEvaluation);
 
   console.log("\nProposal evaluation complete");
   console.log(`Proposal: ${evaluation.proposalId}`);
@@ -84,6 +99,7 @@ function parseArgs(argv: string[]): Args {
     proposalPath: path.resolve(ROOT, get("proposal")),
     outPath: path.resolve(ROOT, get("out")),
     sampleSize,
+    noOffers: argv.includes("--no-offers"),
   };
 }
 
@@ -106,7 +122,6 @@ function normalizeEvent(raw: any): EventBundle {
     eventImageUrl: raw.eventImageUrl ? String(raw.eventImageUrl) : "",
     eventDate: String(raw.eventDate ?? ""),
     platform: String(raw.platform ?? ""),
-    family: String(raw.family ?? ""),
     descriptions: Array.isArray(raw.descriptions)
       ? raw.descriptions.map(String)
       : [],
@@ -180,6 +195,7 @@ function evaluateProposal(
         ? proposal.id
         : "unknown-proposal",
     title: proposal.title,
+    description: proposal.description,
     reason: proposal.reason,
     confidence: proposal.confidence,
     score: proposal.score,
@@ -190,9 +206,20 @@ function evaluateProposal(
     importedCount: importedEvents.length,
     rejectedCount: rejectedEvents.length,
     unmatchedCount: unmatchedEvents.length,
+    importedMatches: importedEvents.map(toMatchSummary),
+    rejectedMatches: rejectedEvents.map(toMatchSummary),
     importedSample: sample(importedEvents, sampleSize),
     rejectedSample: sample(rejectedEvents, sampleSize),
     unmatchedSample: sample(unmatchedEvents, sampleSize),
+  };
+}
+
+function toMatchSummary(event: EventBundle): EventMatchSummary {
+  return {
+    eventId: event.eventId,
+    eventName: event.eventName,
+    platform: event.platform,
+    eventDate: event.eventDate,
   };
 }
 
@@ -200,6 +227,16 @@ function validateProposal(proposal: Partial<RuleProposal>): string[] {
   const warnings: string[] = [];
   if (typeof proposal.id !== "string" || !proposal.id.trim()) {
     warnings.push("Proposal is missing a non-empty string id.");
+  }
+  if (
+    typeof proposal.description !== "string" ||
+    !proposal.description.trim()
+  ) {
+    warnings.push("Proposal is missing a concise description.");
+  } else if (proposal.description.length > MAX_FILTER_DESCRIPTION_LENGTH) {
+    warnings.push(
+      `Proposal description exceeds ${MAX_FILTER_DESCRIPTION_LENGTH} characters.`,
+    );
   }
   if (!Number.isInteger(proposal.score)) {
     warnings.push("Proposal score must be an integer.");
@@ -226,6 +263,20 @@ function sample<T>(items: T[], count: number): T[] {
     result.push(items[Math.floor(i * step)]!);
   }
   return result;
+}
+
+function omitOffersFromEvaluation(evaluation: ProposalEvaluation) {
+  return {
+    ...evaluation,
+    importedSample: evaluation.importedSample.map(omitOffers),
+    rejectedSample: evaluation.rejectedSample.map(omitOffers),
+    unmatchedSample: evaluation.unmatchedSample.map(omitOffers),
+  };
+}
+
+function omitOffers<T extends EventBundle>(event: T): Omit<T, "offers"> {
+  const { offers: _offers, ...eventWithoutOffers } = event;
+  return eventWithoutOffers;
 }
 
 async function writeJson(filePath: string, value: unknown) {

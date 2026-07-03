@@ -1,8 +1,13 @@
 import { spawn } from "node:child_process";
+import type { Dirent } from "node:fs";
 import { mkdir, readFile, writeFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { encode } from "@toon-format/toon";
+import { MAX_FILTER_DESCRIPTION_LENGTH } from "../types";
 import type {
   AnalystResponse,
+  EventFilter,
   ReviewerResponse,
   RuleProposal,
 } from "../types";
@@ -12,7 +17,37 @@ type Role = "analyst" | "reviewer";
 interface OrchestratorOptions {
   maxIterations: number;
   dryRun: boolean;
+  noOffers: boolean;
 }
+
+interface ProposalEvaluationSummary {
+  valid?: boolean;
+  totalEvents?: number;
+  importedCount?: number;
+  rejectedCount?: number;
+  unmatchedCount?: number;
+  warnings?: string[];
+}
+
+interface ProposalOutcome {
+  iteration: number;
+  revision: number;
+  proposal: RuleProposal;
+  evaluation?: ProposalEvaluationSummary;
+  review: ReviewerResponse;
+}
+
+interface RuleRegistryEntry {
+  file: string;
+  id: string;
+  description: string;
+  score: number;
+}
+
+const MAX_REVISIONS = 2;
+const MAX_HISTORY_ENTRIES = 30;
+const MAX_CONTEXT_FILE_CHARS = 50_000;
+const MAX_AGENT_PROMPT_CHARS = 700_000;
 
 const ROOT = process.cwd();
 
@@ -52,11 +87,15 @@ async function main() {
   console.log("Starting rule discovery loop");
   console.log(`Max iterations: ${options.maxIterations}`);
   console.log(`Dry run: ${options.dryRun ? "yes" : "no"}`);
+  console.log(`LLM offer context: ${options.noOffers ? "omitted" : "included"}`);
+
+  const outcomes = await loadPriorOutcomes();
+  console.log(`Loaded prior proposal outcomes: ${outcomes.length}`);
 
   for (let iteration = 1; iteration <= options.maxIterations; iteration++) {
     console.log(`\n=== Iteration ${iteration} ===`);
 
-    await evaluateCurrentRules();
+    await evaluateCurrentRules(options.noOffers);
     await buildRulesRegistry();
 
     const proposalPath = path.join(
@@ -64,9 +103,17 @@ async function main() {
       `proposal-${String(iteration).padStart(4, "0")}.json`,
     );
 
-    const analystResponse = await runAnalyst(iteration, proposalPath);
+    const analystResponse = await runAnalyst(
+      iteration,
+      proposalPath,
+      outcomes,
+      options.noOffers,
+    );
 
-    const proposedRules = analystResponse.proposedRules ?? [];
+    const proposedRules = removeDuplicateProposals(
+      analystResponse.proposedRules ?? [],
+      outcomes,
+    );
 
     if (proposedRules.length === 0) {
       console.log("Analyst proposed no rules. Stopping.");
@@ -74,7 +121,9 @@ async function main() {
     }
 
     for (const proposal of proposedRules) {
-      await processProposal(iteration, proposal, options);
+      outcomes.push(
+        ...(await processProposal(iteration, proposal, options)),
+      );
     }
   }
 
@@ -97,6 +146,7 @@ function parseArgs(args: string[]): OrchestratorOptions {
   return {
     maxIterations,
     dryRun: args.includes("--dry-run"),
+    noOffers: args.includes("--no-offers"),
   };
 }
 
@@ -129,10 +179,10 @@ async function assertFileExists(filePath: string, label: string) {
   }
 }
 
-async function evaluateCurrentRules() {
+async function evaluateCurrentRules(noOffers: boolean) {
   console.log("Evaluating current rules...");
 
-  await runCommand("pnpm", [
+  const args = [
     "tsx",
     "scripts/process.ts",
     "--events",
@@ -141,20 +191,68 @@ async function evaluateCurrentRules() {
     "rules",
     "--out",
     "reports/latest.json",
-  ]);
+  ];
+  if (noOffers) args.push("--no-offers");
+  await runCommand("pnpm", args);
 }
 
 async function buildRulesRegistry() {
   console.log("Building rules registry...");
 
   const ruleFiles = await listRuleFiles(DIRS.rules);
+  const registry: RuleRegistryEntry[] = [];
 
-  const registry = ruleFiles.map((file) => ({
-    file: path.relative(ROOT, file),
-    id: path.basename(file).replace(/\.(ts|js|mjs|cjs)$/, ""),
-  }));
+  for (const file of ruleFiles) {
+    const module = await import(pathToFileURL(file).href);
+    const exported: unknown = module.default;
+    const filters = Array.isArray(exported) ? exported : [exported];
+
+    for (const [index, value] of filters.entries()) {
+      if (!isEventFilter(value)) {
+        throw new Error(
+          `Rule module must default-export described EventFilter objects: ${file}`,
+        );
+      }
+
+      const callbackName = value.decision.name;
+      registry.push({
+        file: path.relative(ROOT, file),
+        id:
+          callbackName && callbackName !== "decision"
+            ? callbackName
+            : `${path.basename(file).replace(/\.[^.]+$/, "")}-${index + 1}`,
+        description: value.description,
+        score: value.score,
+      });
+    }
+  }
+
+  registry.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
 
   await writeJson(FILES.rulesRegistry, registry);
+}
+
+function isEventFilter(value: unknown): value is EventFilter {
+  if (!value || typeof value !== "object") return false;
+  const filter = value as Partial<EventFilter>;
+  return (
+    typeof filter.description === "string" &&
+    filter.description.trim().length > 0 &&
+    filter.description.length <= MAX_FILTER_DESCRIPTION_LENGTH &&
+    Number.isInteger(filter.score) &&
+    typeof filter.decision === "function"
+  );
+}
+
+async function formatActiveFilterSummary(): Promise<string> {
+  const registry = await readJson<RuleRegistryEntry[]>(FILES.rulesRegistry);
+  return encode(
+    registry.map(({ id, description, score }) => ({
+      score,
+      id,
+      description,
+    })),
+  );
 }
 
 async function listRuleFiles(dir: string): Promise<string[]> {
@@ -180,18 +278,19 @@ async function listRuleFiles(dir: string): Promise<string[]> {
 async function runAnalyst(
   iteration: number,
   proposalPath: string,
+  outcomes: ProposalOutcome[],
+  noOffers: boolean,
 ): Promise<AnalystResponse> {
   console.log("Running analyst agent...");
 
   const systemPrompt = await readFile(FILES.analystPrompt, "utf8");
-
+  const activeFilters = await formatActiveFilterSummary();
   const input = await loadContext([
-    FILES.rulesRegistry,
     FILES.ruleStats,
     FILES.unmatchedSample,
     FILES.matchedSample,
-    FILES.latestReport,
   ]);
+  const history = formatOutcomeHistory(outcomes);
 
   const prompt = [
     systemPrompt,
@@ -199,8 +298,19 @@ async function runAnalyst(
     "## Iteration",
     String(iteration),
     "",
+    "## Offer context policy",
+    noOffers
+      ? "Offers are intentionally omitted. Do not propose filters that depend on offers."
+      : "Offers are included and may be used as evidence.",
+    "",
+    "## Active filters (highest precedence first)",
+    activeFilters,
+    "",
     "## Available context files",
     input,
+    "",
+    "## Previous proposal and review outcomes",
+    history,
     "",
     "Return ONLY valid JSON.",
   ].join("\n");
@@ -215,80 +325,280 @@ async function runAnalyst(
   return json;
 }
 
+async function runRevision(args: {
+  iteration: number;
+  proposalPath: string;
+  proposalEvalPath: string;
+  reviewPath: string;
+  noOffers: boolean;
+}): Promise<RuleProposal> {
+  console.log("Running analyst revision...");
+
+  const systemPrompt = await readFile(FILES.analystPrompt, "utf8");
+  const activeFilters = await formatActiveFilterSummary();
+  const input = await loadContext([
+    args.proposalPath,
+    args.proposalEvalPath,
+    args.reviewPath,
+  ]);
+
+  const prompt = [
+    systemPrompt,
+    "",
+    "## Revision task",
+    `Revise the single proposal from iteration ${args.iteration}.`,
+    "Address the reviewer feedback directly.",
+    "Do not return the unchanged score and decision callback.",
+    "Return exactly one proposal inside proposedRules.",
+    args.noOffers
+      ? "Offers are intentionally omitted. The revision must not depend on offers."
+      : "Offer evidence may be used.",
+    "",
+    "## Active filters (highest precedence first)",
+    activeFilters,
+    "",
+    "## Context",
+    input,
+    "",
+    "Return ONLY valid JSON.",
+  ].join("\n");
+
+  const raw = await runAgent("analyst", prompt);
+  const json = parseAgentJson<AnalystResponse>(raw, "analyst");
+  const proposals = json.proposedRules ?? [];
+
+  if (proposals.length !== 1) {
+    throw new Error(
+      `Revision agent must return exactly one proposal, got ${proposals.length}`,
+    );
+  }
+
+  return proposals[0]!;
+}
+
+function removeDuplicateProposals(
+  proposals: RuleProposal[],
+  outcomes: ProposalOutcome[],
+): RuleProposal[] {
+  const seen = new Set(outcomes.map((outcome) =>
+    proposalFingerprint(outcome.proposal),
+  ));
+  const unique: RuleProposal[] = [];
+
+  for (const proposal of proposals) {
+    const fingerprint = proposalFingerprint(proposal);
+    if (seen.has(fingerprint)) {
+      console.log(`Skipping previously reviewed proposal: ${proposal.id}`);
+      continue;
+    }
+    seen.add(fingerprint);
+    unique.push(proposal);
+  }
+
+  return unique;
+}
+
+function proposalFingerprint(proposal: RuleProposal): string {
+  return JSON.stringify([
+    proposal.id,
+    proposal.score,
+    proposal.decision?.replace(/\s+/g, " ").trim(),
+  ]);
+}
+
+function formatOutcomeHistory(outcomes: ProposalOutcome[]): string {
+  const history = outcomes.slice(-MAX_HISTORY_ENTRIES).map((outcome) => ({
+    iteration: outcome.iteration,
+    revision: outcome.revision,
+    proposal: {
+      id: outcome.proposal.id,
+      title: outcome.proposal.title,
+      description: outcome.proposal.description,
+      score: outcome.proposal.score,
+      decision: outcome.proposal.decision,
+    },
+    evaluation: outcome.evaluation,
+    review: outcome.review,
+  }));
+
+  return history.length > 0
+    ? encode(JSON.parse(JSON.stringify(history)))
+    : "_No previous proposal outcomes._";
+}
+
+async function loadPriorOutcomes(): Promise<ProposalOutcome[]> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(DIRS.reviews, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const candidates: Array<{ outcome: ProposalOutcome; modified: number }> = [];
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^review-\d{4}-.+\.json$/.test(entry.name)) {
+      continue;
+    }
+
+    const artifact = entry.name
+      .replace(/^review-/, "")
+      .replace(/\.json$/, "");
+    const proposalPath = path.join(
+      DIRS.proposals,
+      `proposal-${artifact}.json`,
+    );
+    const evaluationPath = path.join(
+      DIRS.reports,
+      `proposal-${artifact}-evaluation.json`,
+    );
+    const reviewPath = path.join(DIRS.reviews, entry.name);
+
+    try {
+      const proposal = await readJson<RuleProposal>(proposalPath);
+      const review = await readJson<ReviewerResponse>(reviewPath);
+      const evaluation = summarizeEvaluation(
+        await readJson<unknown>(evaluationPath),
+      );
+      const revisionMatch = artifact.match(/-revision-(\d+)$/);
+      const reviewStat = await stat(reviewPath);
+
+      candidates.push({
+        modified: reviewStat.mtimeMs,
+        outcome: {
+          iteration: Number(artifact.slice(0, 4)),
+          revision: revisionMatch ? Number(revisionMatch[1]) : 0,
+          proposal,
+          evaluation,
+          review,
+        },
+      });
+    } catch {
+      // Ignore incomplete artifacts from interrupted or legacy runs.
+    }
+  }
+
+  return candidates
+    .sort((a, b) => a.modified - b.modified)
+    .slice(-MAX_HISTORY_ENTRIES)
+    .map(({ outcome }) => outcome);
+}
+
 async function processProposal(
   iteration: number,
   proposal: RuleProposal,
   options: OrchestratorOptions,
-) {
+): Promise<ProposalOutcome[]> {
   if (!proposal.id || typeof proposal.id !== "string") {
     console.warn("Skipping proposal without string id:", proposal);
-    return;
+    return [];
   }
 
+  const outcomes: ProposalOutcome[] = [];
   const safeId = slugify(proposal.id);
+  let candidate = proposal;
 
-  console.log(`\nProcessing proposal: ${safeId}`);
+  for (let revision = 0; revision <= MAX_REVISIONS; revision++) {
+    const artifactId =
+      revision === 0 ? safeId : `${safeId}-revision-${revision}`;
+    console.log(`\nProcessing proposal: ${artifactId}`);
 
-  const proposalPath = path.join(
-    DIRS.proposals,
-    `proposal-${String(iteration).padStart(4, "0")}-${safeId}.json`,
-  );
+    const proposalPath = path.join(
+      DIRS.proposals,
+      `proposal-${String(iteration).padStart(4, "0")}-${artifactId}.json`,
+    );
+    const proposalEvalPath = path.join(
+      DIRS.reports,
+      `proposal-${String(iteration).padStart(4, "0")}-${artifactId}-evaluation.json`,
+    );
+    const reviewPath = path.join(
+      DIRS.reviews,
+      `review-${String(iteration).padStart(4, "0")}-${artifactId}.json`,
+    );
 
-  const proposalEvalPath = path.join(
-    DIRS.reports,
-    `proposal-${String(iteration).padStart(4, "0")}-${safeId}-evaluation.json`,
-  );
+    await writeJson(proposalPath, candidate);
+    await evaluateProposal(
+      proposalPath,
+      proposalEvalPath,
+      options.noOffers,
+    );
 
-  const reviewPath = path.join(
-    DIRS.reviews,
-    `review-${String(iteration).padStart(4, "0")}-${safeId}.json`,
-  );
+    const review = await runReviewer({
+      iteration,
+      proposalPath,
+      proposalEvalPath,
+      reviewPath,
+      noOffers: options.noOffers,
+    });
+    const evaluation = summarizeEvaluation(
+      await readJson<unknown>(proposalEvalPath),
+    );
+    outcomes.push({
+      iteration,
+      revision,
+      proposal: candidate,
+      evaluation,
+      review,
+    });
 
-  await writeJson(proposalPath, proposal);
+    if (review.decision === "reject") {
+      console.log(`Reviewer rejected ${artifactId}`);
+      console.log(review.feedback ?? "");
+      return outcomes;
+    }
 
-  await evaluateProposal(proposalPath, proposalEvalPath);
+    if (review.decision === "revise") {
+      console.log(`Reviewer requested revision for ${artifactId}`);
+      console.log(review.feedback ?? "");
 
-  const review = await runReviewer({
-    iteration,
-    proposalPath,
-    proposalEvalPath,
-    reviewPath,
-  });
+      if (revision === MAX_REVISIONS) {
+        console.log(`Revision limit reached for ${safeId}`);
+        return outcomes;
+      }
 
-  if (review.decision === "reject") {
-    console.log(`Reviewer rejected ${safeId}`);
-    console.log(review.feedback ?? "");
-    return;
+      const revised = await runRevision({
+        iteration,
+        proposalPath,
+        proposalEvalPath,
+        reviewPath,
+        noOffers: options.noOffers,
+      });
+      if (proposalFingerprint(revised) === proposalFingerprint(candidate)) {
+        console.log(`Revision did not change ${safeId}; stopping.`);
+        return outcomes;
+      }
+      candidate = revised;
+      continue;
+    }
+
+    if (review.decision !== "accept") {
+      throw new Error(`Unexpected reviewer decision: ${review.decision}`);
+    }
+
+    console.log(`Reviewer accepted ${artifactId}`);
+    if (options.dryRun) {
+      console.log("Dry run enabled; skipping implementation.");
+      return outcomes;
+    }
+
+    const rulePath = path.join(DIRS.generatedRules, `${safeId}.ts`);
+    await writeGeneratedFilter(candidate, rulePath);
+    await validateGeneratedRule(rulePath, options.noOffers);
+    await buildRulesRegistry();
+    return outcomes;
   }
 
-  if (review.decision === "revise") {
-    console.log(`Reviewer requested revision for ${safeId}`);
-    console.log(review.feedback ?? "");
-    return;
-  }
-
-  if (review.decision !== "accept") {
-    throw new Error(`Unexpected reviewer decision: ${review.decision}`);
-  }
-
-  console.log(`Reviewer accepted ${safeId}`);
-
-  if (options.dryRun) {
-    console.log("Dry run enabled; skipping implementation.");
-    return;
-  }
-
-  const rulePath = path.join(DIRS.generatedRules, `${safeId}.ts`);
-
-  await writeGeneratedFilter(proposal, rulePath);
-
-  await validateGeneratedRule(rulePath);
+  return outcomes;
 }
 
-async function evaluateProposal(proposalPath: string, outPath: string) {
+async function evaluateProposal(
+  proposalPath: string,
+  outPath: string,
+  noOffers: boolean,
+) {
   console.log("Evaluating proposal...");
 
-  await runCommand("pnpm", [
+  const args = [
     "tsx",
     "scripts/evaluate-proposal.ts",
     "--events",
@@ -297,7 +607,9 @@ async function evaluateProposal(proposalPath: string, outPath: string) {
     path.relative(ROOT, proposalPath),
     "--out",
     path.relative(ROOT, outPath),
-  ]);
+  ];
+  if (noOffers) args.push("--no-offers");
+  await runCommand("pnpm", args);
 }
 
 async function runReviewer(args: {
@@ -305,16 +617,17 @@ async function runReviewer(args: {
   proposalPath: string;
   proposalEvalPath: string;
   reviewPath: string;
+  noOffers: boolean;
 }): Promise<ReviewerResponse> {
   console.log("Running reviewer agent...");
 
   const systemPrompt = await readFile(FILES.reviewerPrompt, "utf8");
+  const activeFilters = await formatActiveFilterSummary();
 
   const input = await loadContext([
-    FILES.rulesRegistry,
     args.proposalPath,
     args.proposalEvalPath,
-    FILES.latestReport,
+    FILES.ruleStats,
   ]);
 
   const prompt = [
@@ -322,6 +635,14 @@ async function runReviewer(args: {
     "",
     "## Iteration",
     String(args.iteration),
+    "",
+    "## Offer context policy",
+    args.noOffers
+      ? "Offers are intentionally omitted. Do not request offer-dependent changes."
+      : "Offers are included and may be reviewed.",
+    "",
+    "## Active filters (highest precedence first)",
+    activeFilters,
     "",
     "## Context",
     input,
@@ -351,6 +672,7 @@ async function writeGeneratedFilter(
     'import type { EventFilter } from "../../types";',
     "",
     "const filter: EventFilter = {",
+    `  description: ${JSON.stringify(proposal.description)},`,
     `  score: ${proposal.score},`,
     `  decision: ${proposal.decision},`,
     "};",
@@ -363,12 +685,15 @@ async function writeGeneratedFilter(
   console.log(`Wrote generated filter: ${path.relative(ROOT, rulePath)}`);
 }
 
-async function validateGeneratedRule(rulePath: string) {
+async function validateGeneratedRule(
+  rulePath: string,
+  noOffers: boolean,
+) {
   console.log("Validating generated rule...");
 
   await runCommand("pnpm", ["exec", "tsc", "--noEmit"]);
 
-  await runCommand("pnpm", [
+  const args = [
     "tsx",
     "scripts/process.ts",
     "--events",
@@ -377,12 +702,21 @@ async function validateGeneratedRule(rulePath: string) {
     "rules",
     "--out",
     "reports/latest.json",
-  ]);
+  ];
+  if (noOffers) args.push("--no-offers");
+  await runCommand("pnpm", args);
 
   console.log(`Rule validated: ${path.relative(ROOT, rulePath)}`);
 }
 
 async function runAgent(role: Role, prompt: string): Promise<string> {
+  console.log(`${role} prompt size: ${prompt.length} characters`);
+  if (prompt.length > MAX_AGENT_PROMPT_CHARS) {
+    throw new Error(
+      `${role} prompt is ${prompt.length} characters; maximum configured size is ${MAX_AGENT_PROMPT_CHARS}`,
+    );
+  }
+
   const envName = {
     analyst: "AGENT_CMD_ANALYST",
     reviewer: "AGENT_CMD_REVIEWER",
@@ -487,14 +821,24 @@ async function loadContext(filePaths: string[]): Promise<string> {
 
   for (const filePath of filePaths) {
     try {
-      const content = await readFile(filePath, "utf8");
+      const rawContent = await readFile(filePath, "utf8");
+      const isJson = path.extname(filePath).toLowerCase() === ".json";
+      let content = rawContent;
+      let language = "";
+
+      if (isJson) {
+        content = encode(JSON.parse(rawContent));
+        language = "toon";
+      } else if (/\.(ts|js|mjs|cjs)$/.test(filePath)) {
+        language = "typescript";
+      }
 
       chunks.push(
         [
           `### ${path.relative(ROOT, filePath)}`,
           "",
-          "```",
-          content.slice(0, 80_000),
+          `\`\`\`${language}`,
+          content.slice(0, MAX_CONTEXT_FILE_CHARS),
           "```",
         ].join("\n"),
       );
@@ -596,4 +940,39 @@ function slugify(value: string): string {
 async function writeJson(filePath: string, value: unknown) {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, JSON.stringify(value, null, 2) + "\n", "utf8");
+}
+
+async function readJson<T>(filePath: string): Promise<T> {
+  return JSON.parse(await readFile(filePath, "utf8")) as T;
+}
+
+function summarizeEvaluation(value: unknown): ProposalEvaluationSummary {
+  if (!value || typeof value !== "object") {
+    return {};
+  }
+
+  const evaluation = value as Record<string, unknown>;
+  return {
+    valid:
+      typeof evaluation.valid === "boolean" ? evaluation.valid : undefined,
+    totalEvents:
+      typeof evaluation.totalEvents === "number"
+        ? evaluation.totalEvents
+        : undefined,
+    importedCount:
+      typeof evaluation.importedCount === "number"
+        ? evaluation.importedCount
+        : undefined,
+    rejectedCount:
+      typeof evaluation.rejectedCount === "number"
+        ? evaluation.rejectedCount
+        : undefined,
+    unmatchedCount:
+      typeof evaluation.unmatchedCount === "number"
+        ? evaluation.unmatchedCount
+        : undefined,
+    warnings: Array.isArray(evaluation.warnings)
+      ? evaluation.warnings.map(String).slice(0, 20)
+      : undefined,
+  };
 }

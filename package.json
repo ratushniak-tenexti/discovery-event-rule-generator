@@ -1,5 +1,6 @@
 {
   "scripts": {
+    "compile-rules": "tsx scripts/compile-rules.ts",
     "orchestrate": "tsx scripts/orchestrate.ts",
     "process": "tsx scripts/process.ts",
     "evaluate": "tsx scripts/process.ts",
@@ -9,5 +10,8 @@
     "@types/node": "^22.20.0",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
+  },
+  "dependencies": {
+    "@toon-format/toon": "^2.3.0"
   }
 }

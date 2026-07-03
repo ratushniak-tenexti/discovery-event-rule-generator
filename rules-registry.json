@@ -1,0 +1,74 @@
+[
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectFreePrice",
+    "description": "Reject events when every available offer is free; events without offers do not match.",
+    "score": 1000
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectFlexiblePrice",
+    "description": "Reject pay-what-you-want, pay-what-you-can, pay-what-you-choose, and donation-based pricing found in event or offer text.",
+    "score": 900
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "importParking",
+    "description": "Import events whose name or description mentions parking, unless a higher-scored rejection applies.",
+    "score": 800
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectAncillaryAddOns",
+    "description": "Reject VIP, meet-and-greet, photo-op, package, or lounge add-ons when event text also indicates an upgrade or separately ticketed add-on.",
+    "score": 700
+  },
+  {
+    "file": "rules/generated/rejectancillaryperformancedining.ts",
+    "id": "rejectancillaryperformancedining-1",
+    "description": "Reject events beginning with \"DINNER:\" or explicitly offering exclusive dining before a performance; descriptions are used only when the event name is missing.",
+    "score": 700
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectEducationalEnrollment",
+    "description": "Reject classes, courses, enrollment, lessons, semesters, tuition, and workshops found in event text, plus tuition in offer text.",
+    "score": 650
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectRehearsals",
+    "description": "Reject events whose name or description mentions a rehearsal.",
+    "score": 650
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "importInConcert",
+    "description": "Import events whose name or description contains \"in concert\", unless a higher-scored rule applies.",
+    "score": 600
+  },
+  {
+    "file": "rules/generated/rejectguidedvenuetours.ts",
+    "id": "rejectguidedvenuetours-1",
+    "description": "Reject named backstage, campus, opera-house, theatre, and behind-the-scenes venue tours; descriptions are used only when the event name is missing.",
+    "score": 500
+  },
+  {
+    "file": "rules/filters.ts",
+    "id": "rejectStrongKeywords",
+    "description": "Reject event names identifying subscriptions, StagePasses, or passes, including plural forms; descriptions are ignored.",
+    "score": 100
+  },
+  {
+    "file": "rules/generated/importexplicitclassicalbilling.ts",
+    "id": "importexplicitclassicalbilling-1",
+    "description": "Import explicit classical billing that names a conductor or ends with a recognized instrumental or vocal soloist role.",
+    "score": 50
+  },
+  {
+    "file": "rules/generated/importexplicitperformanceforms.ts",
+    "id": "importexplicitperformanceforms-1",
+    "description": "Import explicit recitals, chamber music, oratorios, numbered symphonies and concertos, and clearly named concerto works.",
+    "score": 50
+  }
+]

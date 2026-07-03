@@ -4,8 +4,7 @@ export interface EventBundle {
   eventImageUrl?: string;
   eventDate: string;
   platform: string;
-  family: string;
-  descriptions: string[];
+  descriptions?: string[];
   eventId: string;
   offers: Offer[];
 }
@@ -18,17 +17,21 @@ export interface Offer {
 
 export type FilterDecision = "import" | "reject";
 
+export const MAX_FILTER_DESCRIPTION_LENGTH = 240;
+
 export type EventDecision = (
   event: EventBundle,
 ) => FilterDecision | null;
 
 export interface EventFilter {
+  description: string;
   score: number;
   decision: EventDecision;
 }
 
 export interface RuleProposal {
   id: string;
+  description: string;
   title?: string;
   reason?: string;
   confidence?: number;

@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { MAX_FILTER_DESCRIPTION_LENGTH } from "../types";
 import type {
   EventBundle,
   EventFilter,
@@ -33,18 +34,22 @@ interface FilterStat {
 }
 
 interface EvaluatedEvent extends EventBundle {
+  finalDecision: FilterDecision;
+  decisionSource: "filter" | "default";
   results: FilterMatch[];
 }
 
 interface EvaluationOutput {
   totalEvents: number;
   imported: number;
+  explicitlyImported: number;
+  defaultImported: number;
   rejected: number;
   filterStats: FilterStat[];
   rejectedEvents: EvaluatedEvent[];
   importedSample: EvaluatedEvent[];
   rejectedSample: EvaluatedEvent[];
-  unmatchedSample: EventBundle[];
+  unmatchedSample: EvaluatedEvent[];
 }
 
 interface Args {
@@ -53,6 +58,7 @@ interface Args {
   outPath: string;
   samplesDir: string;
   sampleSize: number;
+  noOffers: boolean;
 }
 
 const ROOT = process.cwd();
@@ -71,30 +77,35 @@ async function main() {
   console.log(`Loaded ${filters.length} scored filters`);
 
   const output = evaluate(events, filters, args.sampleSize);
+  const reportOutput = args.noOffers
+    ? omitOffersFromOutput(output)
+    : output;
 
   await mkdir(path.dirname(args.outPath), { recursive: true });
   await mkdir(args.samplesDir, { recursive: true });
-  await writeJson(args.outPath, output);
+  await writeJson(args.outPath, reportOutput);
   await writeJson(
     path.join(args.samplesDir, "rule-stats.json"),
-    output.filterStats,
+    reportOutput.filterStats,
   );
   await writeJson(path.join(args.samplesDir, "matched-sample.json"), {
-    importedSample: output.importedSample,
-    rejectedSample: output.rejectedSample,
+    importedSample: reportOutput.importedSample,
+    rejectedSample: reportOutput.rejectedSample,
   });
   await writeJson(
     path.join(args.samplesDir, "unmatched-sample.json"),
-    output.unmatchedSample,
+    reportOutput.unmatchedSample,
   );
   await writeJson(
     path.join(args.samplesDir, "rejected-events.json"),
-    output.rejectedEvents,
+    reportOutput.rejectedEvents,
   );
 
   console.log("\nProcessing complete");
   console.log(`Total:    ${output.totalEvents}`);
   console.log(`Imported: ${output.imported}`);
+  console.log(`  Filter: ${output.explicitlyImported}`);
+  console.log(`  Default: ${output.defaultImported}`);
   console.log(`Rejected: ${output.rejected}`);
   console.log(`\nWrote ${path.relative(ROOT, args.outPath)}`);
 }
@@ -139,6 +150,7 @@ function parseArgs(argv: string[]): Args {
     outPath,
     samplesDir: path.dirname(outPath),
     sampleSize,
+    noOffers: argv.includes("--no-offers"),
   };
 }
 
@@ -157,7 +169,6 @@ function normalizeEvent(raw: any): EventBundle {
     eventImageUrl: raw.eventImageUrl ? String(raw.eventImageUrl) : "",
     eventDate: String(raw.eventDate ?? ""),
     platform: String(raw.platform ?? ""),
-    family: String(raw.family ?? ""),
     descriptions: Array.isArray(raw.descriptions)
       ? raw.descriptions.map(String)
       : [],
@@ -214,7 +225,13 @@ async function loadFilters(rulesDir: string): Promise<LoadedFilter[]> {
 function isEventFilter(value: unknown): value is EventFilter {
   if (!value || typeof value !== "object") return false;
   const filter = value as Partial<EventFilter>;
-  return Number.isInteger(filter.score) && typeof filter.decision === "function";
+  return (
+    typeof filter.description === "string" &&
+    filter.description.trim().length > 0 &&
+    filter.description.length <= MAX_FILTER_DESCRIPTION_LENGTH &&
+    Number.isInteger(filter.score) &&
+    typeof filter.decision === "function"
+  );
 }
 
 async function listTypeScriptFiles(dir: string): Promise<string[]> {
@@ -259,9 +276,9 @@ function evaluate(
     });
   }
 
-  const importedEvents: EvaluatedEvent[] = [];
+  const explicitlyImportedEvents: EvaluatedEvent[] = [];
+  const defaultImportedEvents: EvaluatedEvent[] = [];
   const rejectedEvents: EvaluatedEvent[] = [];
-  const unmatchedEvents: EventBundle[] = [];
 
   for (const event of events) {
     const results: FilterMatch[] = [];
@@ -295,24 +312,41 @@ function evaluate(
       break;
     }
 
-    if (results.length === 0) unmatchedEvents.push(event);
+    const matchedResult = results[0];
+    const finalDecision = matchedResult?.decision ?? "import";
+    const decisionSource = matchedResult ? "filter" : "default";
+    const evaluated: EvaluatedEvent = {
+      ...event,
+      finalDecision,
+      decisionSource,
+      results,
+    };
 
-    const evaluated = { ...event, results };
-    if (results[0]?.decision === "reject") rejectedEvents.push(evaluated);
-    else importedEvents.push(evaluated);
+    if (finalDecision === "reject") {
+      rejectedEvents.push(evaluated);
+    } else if (decisionSource === "filter") {
+      explicitlyImportedEvents.push(evaluated);
+    } else {
+      defaultImportedEvents.push(evaluated);
+    }
   }
+
+  const imported =
+    explicitlyImportedEvents.length + defaultImportedEvents.length;
 
   return {
     totalEvents: events.length,
-    imported: importedEvents.length,
+    imported,
+    explicitlyImported: explicitlyImportedEvents.length,
+    defaultImported: defaultImportedEvents.length,
     rejected: rejectedEvents.length,
     filterStats: [...stats.values()]
       .filter((stat) => stat.imports + stat.rejects > 0)
       .sort((a, b) => b.score - a.score),
     rejectedEvents,
-    importedSample: sample(importedEvents, sampleSize),
+    importedSample: sample(explicitlyImportedEvents, sampleSize),
     rejectedSample: sample(rejectedEvents, sampleSize),
-    unmatchedSample: sample(unmatchedEvents, sampleSize),
+    unmatchedSample: sample(defaultImportedEvents, sampleSize),
   };
 }
 
@@ -324,6 +358,21 @@ function sample<T>(items: T[], count: number): T[] {
     result.push(items[Math.floor(i * step)]!);
   }
   return result;
+}
+
+function omitOffersFromOutput(output: EvaluationOutput) {
+  return {
+    ...output,
+    rejectedEvents: output.rejectedEvents.map(omitOffers),
+    importedSample: output.importedSample.map(omitOffers),
+    rejectedSample: output.rejectedSample.map(omitOffers),
+    unmatchedSample: output.unmatchedSample.map(omitOffers),
+  };
+}
+
+function omitOffers<T extends EventBundle>(event: T): Omit<T, "offers"> {
+  const { offers: _offers, ...eventWithoutOffers } = event;
+  return eventWithoutOffers;
 }
 
 async function writeJson(filePath: string, value: unknown) {
