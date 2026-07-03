@@ -13,6 +13,16 @@ import type {
 } from "../types";
 
 type Role = "analyst" | "reviewer";
+type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh";
+
+interface AgentConfig {
+  model: string;
+  reasoningEffort: ReasoningEffort;
+}
+
+interface OrchestrationConfig {
+  agents: Record<Role, AgentConfig>;
+}
 
 interface OrchestratorOptions {
   maxIterations: number;
@@ -48,8 +58,16 @@ const MAX_REVISIONS = 2;
 const MAX_HISTORY_ENTRIES = 30;
 const MAX_CONTEXT_FILE_CHARS = 50_000;
 const MAX_AGENT_PROMPT_CHARS = 700_000;
+const REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
 
 const ROOT = process.cwd();
+let orchestrationConfig: OrchestrationConfig;
 
 const DIRS = {
   data: path.join(ROOT, "data"),
@@ -71,6 +89,7 @@ const FILES = {
   unmatchedSample: path.join(DIRS.reports, "unmatched-sample.json"),
   matchedSample: path.join(DIRS.reports, "matched-sample.json"),
   rulesRegistry: path.join(ROOT, "rules-registry.json"),
+  orchestrationConfig: path.join(ROOT, "orchestration.config.json"),
 };
 
 main().catch((error) => {
@@ -83,11 +102,18 @@ async function main() {
   const options = parseArgs(process.argv.slice(2));
 
   await ensureProjectShape();
+  orchestrationConfig = await loadOrchestrationConfig();
 
   console.log("Starting rule discovery loop");
   console.log(`Max iterations: ${options.maxIterations}`);
   console.log(`Dry run: ${options.dryRun ? "yes" : "no"}`);
   console.log(`LLM offer context: ${options.noOffers ? "omitted" : "included"}`);
+  for (const role of ["analyst", "reviewer"] as const) {
+    const config = orchestrationConfig.agents[role];
+    console.log(
+      `${role} agent: ${config.model} (${config.reasoningEffort} reasoning)`,
+    );
+  }
 
   const outcomes = await loadPriorOutcomes();
   console.log(`Loaded prior proposal outcomes: ${outcomes.length}`);
@@ -166,6 +192,10 @@ async function ensureProjectShape() {
   await assertFileExists(FILES.events, "events JSON file");
   await assertFileExists(FILES.analystPrompt, "analyst prompt");
   await assertFileExists(FILES.reviewerPrompt, "reviewer prompt");
+  await assertFileExists(
+    FILES.orchestrationConfig,
+    "orchestration configuration",
+  );
 }
 
 async function assertFileExists(filePath: string, label: string) {
@@ -177,6 +207,57 @@ async function assertFileExists(filePath: string, label: string) {
   } catch {
     throw new Error(`Missing ${label}: ${filePath}`);
   }
+}
+
+async function loadOrchestrationConfig(): Promise<OrchestrationConfig> {
+  const parsed = await readJson<unknown>(FILES.orchestrationConfig);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("orchestration.config.json must contain an object.");
+  }
+
+  const agents = (parsed as { agents?: unknown }).agents;
+  if (!agents || typeof agents !== "object") {
+    throw new Error(
+      "orchestration.config.json must contain an agents object.",
+    );
+  }
+
+  return {
+    agents: {
+      analyst: parseAgentConfig(
+        (agents as Record<string, unknown>).analyst,
+        "analyst",
+      ),
+      reviewer: parseAgentConfig(
+        (agents as Record<string, unknown>).reviewer,
+        "reviewer",
+      ),
+    },
+  };
+}
+
+function parseAgentConfig(value: unknown, role: Role): AgentConfig {
+  if (!value || typeof value !== "object") {
+    throw new Error(`Missing ${role} configuration.`);
+  }
+
+  const config = value as Partial<Record<keyof AgentConfig, unknown>>;
+  if (typeof config.model !== "string" || !config.model.trim()) {
+    throw new Error(`${role}.model must be a non-empty string.`);
+  }
+  if (
+    typeof config.reasoningEffort !== "string" ||
+    !REASONING_EFFORTS.has(config.reasoningEffort as ReasoningEffort)
+  ) {
+    throw new Error(
+      `${role}.reasoningEffort must be one of: ${[...REASONING_EFFORTS].join(", ")}.`,
+    );
+  }
+
+  return {
+    model: config.model.trim(),
+    reasoningEffort: config.reasoningEffort as ReasoningEffort,
+  };
 }
 
 async function evaluateCurrentRules(noOffers: boolean) {
@@ -722,17 +803,33 @@ async function runAgent(role: Role, prompt: string): Promise<string> {
     reviewer: "AGENT_CMD_REVIEWER",
   }[role];
 
-  const fallback = process.env.AGENT_CMD ?? "codex exec -";
+  const commandOverride = process.env[envName] ?? process.env.AGENT_CMD;
+  if (commandOverride) {
+    console.log(`${role} agent command overridden by environment`);
+    return await runCommandShell(commandOverride, prompt);
+  }
 
-  const command = process.env[envName] ?? fallback;
-
-  return await runCommandShell(command, prompt);
+  const config = orchestrationConfig.agents[role];
+  return await runCommand(
+    "codex",
+    [
+      "exec",
+      "--model",
+      config.model,
+      "--config",
+      `model_reasoning_effort="${config.reasoningEffort}"`,
+      "-",
+    ],
+    prompt,
+    false,
+  );
 }
 
 async function runCommand(
   command: string,
   args: string[],
   stdin?: string,
+  streamStdout = true,
 ): Promise<string> {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, {
@@ -747,7 +844,7 @@ async function runCommand(
     child.stdout.on("data", (chunk) => {
       const text = String(chunk);
       stdout += text;
-      process.stdout.write(text);
+      if (streamStdout) process.stdout.write(text);
     });
 
     child.stderr.on("data", (chunk) => {
