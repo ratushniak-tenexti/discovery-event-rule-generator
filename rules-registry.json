@@ -42,6 +42,12 @@
     "score": 650
   },
   {
+    "file": "rules/generated/rejectstructuredtalksandscreenings.ts",
+    "id": "rejectstructuredtalksandscreenings-1",
+    "description": "Reject event names framed as “in conversation,” “evening conversation,” or “screening and conversation”; descriptions are checked only when eventName is blank.",
+    "score": 625
+  },
+  {
     "file": "rules/filters.ts",
     "id": "importInConcert",
     "description": "Import events whose name or description contains \"in concert\", unless a higher-scored rule applies.",
@@ -54,10 +60,22 @@
     "score": 500
   },
   {
+    "file": "rules/generated/rejectreligiousobservanceservices.ts",
+    "id": "rejectreligiousobservanceservices-1",
+    "description": "Reject services explicitly associated with High Holy Days, Rosh Hashanah, or Yom Kippur; descriptions are checked only when eventName is blank, avoiding artistic works titled “Sacred Service.”",
+    "score": 300
+  },
+  {
+    "file": "rules/generated/rejectyogasoundbaths.ts",
+    "id": "rejectyogasoundbaths-1",
+    "description": "Reject event names combining yoga with Nidra or a sound bath; descriptions are checked only when eventName is blank, and generic artistic uses of yoga do not match.",
+    "score": 300
+  },
+  {
     "file": "rules/filters.ts",
     "id": "rejectStrongKeywords",
     "description": "Reject event names identifying subscriptions, StagePasses, or passes, including plural forms; descriptions are ignored.",
-    "score": 100
+    "score": 200
   },
   {
     "file": "rules/generated/importexplicitclassicalbilling.ts",
@@ -66,9 +84,27 @@
     "score": 50
   },
   {
+    "file": "rules/generated/importexplicitmusicalbilling.ts",
+    "id": "importexplicitmusicalbilling-1",
+    "description": "Import eventName ending in “The Musical,” “A New Musical,” or “Parody Musical,” allowing terminal punctuation or closing HTML; ignores descriptions and excludes following subtitles or words.",
+    "score": 50
+  },
+  {
     "file": "rules/generated/importexplicitperformanceforms.ts",
     "id": "importexplicitperformanceforms-1",
     "description": "Import explicit recitals, chamber music, oratorios, numbered symphonies and concertos, and clearly named concerto works.",
     "score": 50
+  },
+  {
+    "file": "rules/generated/importexplicitdancebilling.ts",
+    "id": "importexplicitdancebilling-1",
+    "description": "Import event names naming ballet, a dance company/festival/party, Dance on Film, or a colon-led dance work; ignores descriptions and yields to higher-scored filters.",
+    "score": 40
+  },
+  {
+    "file": "rules/generated/importexplicitensemblebilling.ts",
+    "id": "importexplicitensemblebilling-1",
+    "description": "Import names containing orchestra, choir, or chorus, or billing band/duo through octet at the end or before with, featuring, plays, in concert, or & Friends; ignores descriptions.",
+    "score": 40
   }
 ]
