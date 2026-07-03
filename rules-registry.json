@@ -42,10 +42,22 @@
     "score": 650
   },
   {
+    "file": "rules/generated/rejectparticipantauditions-1.ts",
+    "id": "rejectparticipantauditions-1-1",
+    "description": "Reject audition registration and names ending in final, open, or general audition(s); uses descriptions only when eventName is blank and excludes incidental audition references.",
+    "score": 640
+  },
+  {
     "file": "rules/generated/rejectstructuredtalksandscreenings.ts",
     "id": "rejectstructuredtalksandscreenings-1",
     "description": "Reject event names framed as “in conversation,” “evening conversation,” or “screening and conversation”; descriptions are checked only when eventName is blank.",
     "score": 625
+  },
+  {
+    "file": "rules/generated/rejectexplicitfundraisers-1.ts",
+    "id": "rejectexplicitfundraisers-1-1",
+    "description": "Reject names explicitly beginning with “Fundraiser”; uses descriptions only when eventName is blank and excludes benefit concerts, galas, and incidental fundraising references.",
+    "score": 620
   },
   {
     "file": "rules/filters.ts",
@@ -96,6 +108,18 @@
     "score": 50
   },
   {
+    "file": "rules/generated/importexplicitvarietyperformancebilling-1.ts",
+    "id": "importexplicitvarietyperformancebilling-1-1",
+    "description": "Import names explicitly billing comedy, stand-up, improv, cabaret, circus, or cirque; uses eventName only and yields to all higher-scored rejection rules.",
+    "score": 45
+  },
+  {
+    "file": "rules/generated/importexplicittributebilling-1.ts",
+    "id": "importexplicittributebilling-1-1",
+    "description": "Import event names where tribute is the main billing segment or names a tribute show, band, experience, or project; ignores descriptions and excludes incidental special-tribute wording.",
+    "score": 44
+  },
+  {
     "file": "rules/generated/importexplicitdancebilling.ts",
     "id": "importexplicitdancebilling-1",
     "description": "Import event names naming ballet, a dance company/festival/party, Dance on Film, or a colon-led dance work; ignores descriptions and yields to higher-scored filters.",
@@ -106,5 +130,11 @@
     "id": "importexplicitensemblebilling-1",
     "description": "Import names containing orchestra, choir, or chorus, or billing band/duo through octet at the end or before with, featuring, plays, in concert, or & Friends; ignores descriptions.",
     "score": 40
+  },
+  {
+    "file": "rules/generated/importexplicitperformancegenres-1.ts",
+    "id": "importexplicitperformancegenres-1-1",
+    "description": "Import eventName-only matches for listed genres plus explicit qualifiers, or specific Broadway/opera billing phrases; ignores blank names, bare genres, and generic ensemble qualifiers; runs below stronger performance imports.",
+    "score": 38
   }
 ]
